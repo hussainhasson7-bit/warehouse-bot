@@ -71,6 +71,60 @@ def normalize(text: str) -> str:
     return text.lower()
 
 
+ARABIC_DIGITS = "٠١٢٣٤٥٦٧٨٩"
+DIGIT_TRANSLATION = str.maketrans(ARABIC_DIGITS, "0123456789")
+
+
+def parse_qty(p) -> float:
+    try:
+        return float(str(p.get("qty", "0")).strip())
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def filter_query(text: str):
+    """
+    يفحص إذا الرسالة تحتوي معايير فلترة (موقع / كمية / نافذ) ويرجع نتايج مفلترة.
+    يرجع None إذا الرسالة ما فيها أي معيار من هذا النوع (يعني بحث عادي بالاسم).
+    """
+    q = text.translate(DIGIT_TRANSLATION).strip()
+    q_norm = normalize(q)
+
+    filters_found = False
+    candidates = parts_data
+
+    # فلترة بالموقع: "موقع B218" أو "موقع: B218"
+    loc_match = __import__("re").search(r"موقع\s*[:\-]?\s*(\S+)", q_norm)
+    if loc_match:
+        loc_value = loc_match.group(1).strip()
+        candidates = [p for p in candidates if normalize(p.get("location", "")) == loc_value]
+        filters_found = True
+
+    # فلترة: كمية اقل/أقل من رقم
+    less_match = __import__("re").search(r"(?:كمية|كميه)\s*(?:اقل|أقل)\s*من\s*(\d+)", q_norm)
+    if less_match:
+        threshold = float(less_match.group(1))
+        candidates = [p for p in candidates if parse_qty(p) < threshold]
+        filters_found = True
+
+    # فلترة: كمية اكثر/أكثر من رقم
+    more_match = __import__("re").search(r"(?:كمية|كميه)\s*(?:اكثر|أكثر)\s*من\s*(\d+)", q_norm)
+    if more_match:
+        threshold = float(more_match.group(1))
+        candidates = [p for p in candidates if parse_qty(p) > threshold]
+        filters_found = True
+
+    # فلترة: نافذ / خالص / منتهي (كمية = صفر)
+    if any(word in q_norm for word in ["نافذ", "خالص", "منتهي", "منتهية"]):
+        candidates = [p for p in candidates if parse_qty(p) == 0]
+        filters_found = True
+
+    if not filters_found:
+        return None
+
+    return candidates
+
+
 def search_parts(query: str):
     """
     يدور عن القطعة بثلاث مراحل:
@@ -138,6 +192,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "مثال: فلتر زيت لاندكروزر\n"
         "أو: 45 (رمز القطعة)\n"
         "🎙️ أو سجل رسالة صوتية وگول اسم القطعة\n\n"
+        "🔍 فلترة متقدمة:\n"
+        "- موقع B218\n"
+        "- كمية اقل من 5\n"
+        "- كمية اكثر من 20\n"
+        "- نافذ (يطلع كل القطع الخالصة)\n\n"
         f"عدد القطع المسجلة حالياً: {len(parts_data)}"
     )
 
@@ -188,6 +247,21 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await processing_msg.edit_text(f'سمعتك تگول: "{text}"')
 
+    filtered = filter_query(text)
+    if filtered is not None:
+        if not filtered:
+            await update.message.reply_text("❌ ما لكيت أي قطعة مطابقة لهذي المعايير.")
+            return
+        total = len(filtered)
+        shown = filtered[:20]
+        header = f"لكيت {total} نتيجة"
+        if total > 20:
+            header += " (عرض أول 20 بس)"
+        header += ":\n\n"
+        body = "\n\n".join(format_result(p) for p in shown)
+        await update.message.reply_text(header + body, parse_mode="Markdown")
+        return
+
     results = search_parts(text)
     if not results:
         await update.message.reply_text(
@@ -206,6 +280,24 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.message.text.strip()
+
+    # نفحص أول إذا الرسالة فيها معايير فلترة (موقع/كمية/نافذ)
+    filtered = filter_query(query)
+    if filtered is not None:
+        if not filtered:
+            await update.message.reply_text("❌ ما لكيت أي قطعة مطابقة لهذي المعايير.")
+            return
+
+        total = len(filtered)
+        shown = filtered[:20]
+        header = f"لكيت {total} نتيجة"
+        if total > 20:
+            header += " (عرض أول 20 بس)"
+        header += ":\n\n"
+        body = "\n\n".join(format_result(p) for p in shown)
+        await update.message.reply_text(header + body, parse_mode="Markdown")
+        return
+
     results = search_parts(query)
 
     if not results:
