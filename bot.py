@@ -8,6 +8,8 @@ import csv
 import os
 import logging
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from difflib import SequenceMatcher
 
 from telegram import Update
@@ -315,6 +317,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(header + body, parse_mode="Markdown")
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    """خادم بسيط بس عشان Render يشوف بورت مفتوح ويعتبر الخدمة شغالة"""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"warehouse-bot is running")
+
+    def log_message(self, format, *args):
+        pass  # نسكت لوگز HTTP عشان ما تخلط مع لوگز البوت
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
 def main():
     if not BOT_TOKEN:
         raise RuntimeError(
@@ -322,6 +342,9 @@ def main():
         )
 
     load_parts()
+
+    # نشغل خادم الصحة بخيط منفصل عشان Render يعتبر الخدمة شغالة فوراً
+    threading.Thread(target=start_health_server, daemon=True).start()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
