@@ -7,6 +7,7 @@
 import csv
 import os
 import logging
+import tempfile
 from difflib import SequenceMatcher
 
 from telegram import Update
@@ -17,6 +18,13 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
+
+import speech_recognition as sr
+from pydub import AudioSegment
+import imageio_ffmpeg
+
+# نوجه pydub لاستخدام نسخة ffmpeg الجاهزة اللي انثبتت مع imageio-ffmpeg
+AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -126,9 +134,10 @@ def format_result(p: dict) -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً بيك 👋\n\n"
-        "أرسلي اسم القطعة أو رمزها وراح أدورلك عليها بالمخزن.\n"
+        "أرسلي اسم القطعة أو رمزها وراح أدورلك عليها بالمخزن (نص أو تسجيل صوتي).\n"
         "مثال: فلتر زيت لاندكروزر\n"
-        "أو: 45 (رمز القطعة)\n\n"
+        "أو: 45 (رمز القطعة)\n"
+        "🎙️ أو سجل رسالة صوتية وگول اسم القطعة\n\n"
         f"عدد القطع المسجلة حالياً: {len(parts_data)}"
     )
 
@@ -137,6 +146,62 @@ async def reload_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """أمر لإعادة تحميل البيانات لو تحدّث ملف الإكسل (يشتغل بس لو حدّثت parts.csv بالسيرفر)"""
     load_parts()
     await update.message.reply_text(f"✅ تم تحديث البيانات. عدد القطع: {len(parts_data)}")
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """يستقبل رسالة صوتية، يحولها لنص، وبعدها يسوي نفس البحث العادي"""
+    processing_msg = await update.message.reply_text("🎙️ جاري تحويل الصوت لنص...")
+
+    voice = update.message.voice
+    tg_file = await context.bot.get_file(voice.file_id)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ogg_path = os.path.join(tmp_dir, "voice.ogg")
+        wav_path = os.path.join(tmp_dir, "voice.wav")
+
+        await tg_file.download_to_drive(ogg_path)
+
+        try:
+            audio = AudioSegment.from_file(ogg_path)
+            audio.export(wav_path, format="wav")
+
+            recognizer = sr.Recognizer()
+            with sr.AudioFile(wav_path) as source:
+                audio_data = recognizer.record(source)
+
+            try:
+                text = recognizer.recognize_google(audio_data, language="ar-IQ")
+            except sr.UnknownValueError:
+                text = recognizer.recognize_google(audio_data, language="ar")
+
+        except sr.UnknownValueError:
+            await processing_msg.edit_text(
+                "ما گدرت افهم الصوت. جرب تسجل بصوت أوضح وبمكان هادي."
+            )
+            return
+        except Exception as e:
+            logger.error(f"خطأ بمعالجة الصوت: {e}")
+            await processing_msg.edit_text(
+                "صار خطأ بمعالجة الصوت. جرب مرة ثانية أو اكتب اسم القطعة."
+            )
+            return
+
+    await processing_msg.edit_text(f'سمعتك تگول: "{text}"')
+
+    results = search_parts(text)
+    if not results:
+        await update.message.reply_text(
+            "ما لكيت أي قطعة مطابقة لهذا النص.\n"
+            "جرب تسجل الاسم بشكل أوضح، أو اكتبه نص."
+        )
+        return
+
+    if len(results) == 1:
+        await update.message.reply_text(format_result(results[0]), parse_mode="Markdown")
+    else:
+        header = f"لكيت {len(results)} نتيجة:\n\n"
+        body = "\n\n".join(format_result(p) for p in results)
+        await update.message.reply_text(header + body, parse_mode="Markdown")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -170,6 +235,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reload", reload_data))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("البوت اشتغل... 🚀")
