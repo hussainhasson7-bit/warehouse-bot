@@ -1,20 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-بوت تليكرام لمخزن قطع الغيار
+بوت تليكرام لمخزن قطع الغيار (نسخة Webhook)
 يقرا بيانات من parts.csv ويرد على استفسارات المستخدم عن موقع/كمية أي قطعة
+يستخدم Webhook بدل Polling عشان يشتغل مع Render بدون ما ينام
 """
 
 import csv
 import os
 import logging
 import tempfile
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from difflib import SequenceMatcher
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import threading
 
 from telegram import Update
 from telegram.ext import (
-    ApplicationBuilder,
+    Application,
     CommandHandler,
     MessageHandler,
     ContextTypes,
@@ -35,9 +37,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ===== الإعدادات =====
-BOT_TOKEN = os.environ.get("BOT_TOKEN")  # التوكن ياخذه من متغير بيئة (Environment Variable)
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CSV_PATH = os.path.join(os.path.dirname(__file__), "parts.csv")
-MAX_RESULTS = 8  # أقصى عدد نتائج نرجعها بكل بحث
+MAX_RESULTS = 8
+WEBHOOK_PORT = int(os.environ.get("PORT", 10000))
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "https://warehouse-bot-3h3t.onrender.com")
 
 # ===== تحميل البيانات =====
 parts_data = []
@@ -47,6 +51,9 @@ def load_parts():
     """يقرا ملف parts.csv ويحمله بالذاكرة"""
     global parts_data
     parts_data = []
+    if not os.path.exists(CSV_PATH):
+        logger.warning(f"ملف {CSV_PATH} ما موجود، تحميل بيانات فارغة")
+        return
     with open(CSV_PATH, encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -55,18 +62,17 @@ def load_parts():
 
 
 def normalize(text: str) -> str:
-    """تبسيط النص العربي عشان البحث يصير أدق (إزالة تشكيل، توحيد أشكال الألف والياء والتاء)"""
+    """تبسيط النص العربي عشان البحث يصير أدق"""
     if not text:
         return ""
     text = text.strip()
     replacements = {
         "أ": "ا", "إ": "ا", "آ": "ا",
         "ى": "ي", "ة": "ه",
-        "ـ": "",  # تطويل
+        "ـ": "",
     }
     for a, b in replacements.items():
         text = text.replace(a, b)
-    # حذف التشكيل
     diacritics = "ًٌٍَُِّْ"
     for d in diacritics:
         text = text.replace(d, "")
@@ -85,38 +91,35 @@ def parse_qty(p) -> float:
 
 
 def filter_query(text: str):
-    """
-    يفحص إذا الرسالة تحتوي معايير فلترة (موقع / كمية / نافذ) ويرجع نتايج مفلترة.
-    يرجع None إذا الرسالة ما فيها أي معيار من هذا النوع (يعني بحث عادي بالاسم).
-    """
+    """يفحص إذا الرسالة تحتوي معايير فلترة"""
     q = text.translate(DIGIT_TRANSLATION).strip()
     q_norm = normalize(q)
 
     filters_found = False
     candidates = parts_data
 
-    # فلترة بالموقع: "موقع B218" أو "موقع: B218"
+    # فلترة بالموقع
     loc_match = __import__("re").search(r"موقع\s*[:\-]?\s*(\S+)", q_norm)
     if loc_match:
         loc_value = loc_match.group(1).strip()
         candidates = [p for p in candidates if normalize(p.get("location", "")) == loc_value]
         filters_found = True
 
-    # فلترة: كمية اقل/أقل من رقم
+    # فلترة: كمية اقل من رقم
     less_match = __import__("re").search(r"(?:كمية|كميه)\s*(?:اقل|أقل)\s*من\s*(\d+)", q_norm)
     if less_match:
         threshold = float(less_match.group(1))
         candidates = [p for p in candidates if parse_qty(p) < threshold]
         filters_found = True
 
-    # فلترة: كمية اكثر/أكثر من رقم
+    # فلترة: كمية اكثر من رقم
     more_match = __import__("re").search(r"(?:كمية|كميه)\s*(?:اكثر|أكثر)\s*من\s*(\d+)", q_norm)
     if more_match:
         threshold = float(more_match.group(1))
         candidates = [p for p in candidates if parse_qty(p) > threshold]
         filters_found = True
 
-    # فلترة: نافذ / خالص / منتهي (كمية = صفر)
+    # فلترة: نافذ / خالص / منتهي
     if any(word in q_norm for word in ["نافذ", "خالص", "منتهي", "منتهية"]):
         candidates = [p for p in candidates if parse_qty(p) == 0]
         filters_found = True
@@ -128,12 +131,7 @@ def filter_query(text: str):
 
 
 def search_parts(query: str):
-    """
-    يدور عن القطعة بثلاث مراحل:
-    1) تطابق تام بالرمز (code)
-    2) تطابق جزئي بالاسم (كل كلمات البحث موجودة بالاسم)
-    3) تشابه تقريبي (fuzzy) لو ما لقى شي بالمرحلتين فوق
-    """
+    """يدور عن القطعة بثلاث مراحل"""
     q_norm = normalize(query)
     if not q_norm:
         return []
@@ -144,7 +142,7 @@ def search_parts(query: str):
         if code_matches:
             return code_matches[:MAX_RESULTS]
 
-    # 2) بحث جزئي - كل كلمة بالسؤال لازم تكون موجودة بالاسم
+    # 2) بحث جزئي
     query_words = q_norm.split()
     contains_matches = []
     for p in parts_data:
@@ -152,11 +150,10 @@ def search_parts(query: str):
         if all(w in name_norm for w in query_words):
             contains_matches.append(p)
     if contains_matches:
-        # رتبها: الأقرب بالطول أول (الاسم الأقصر يعني تطابق أدق)
         contains_matches.sort(key=lambda p: len(p.get("name", "")))
         return contains_matches[:MAX_RESULTS]
 
-    # 3) بحث تقريبي (fuzzy) لو مافيه نتايج مباشرة
+    # 3) بحث تقريبي
     scored = []
     for p in parts_data:
         name_norm = normalize(p.get("name", ""))
@@ -204,13 +201,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def reload_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """أمر لإعادة تحميل البيانات لو تحدّث ملف الإكسل (يشتغل بس لو حدّثت parts.csv بالسيرفر)"""
+    """أمر لإعادة تحميل البيانات"""
     load_parts()
     await update.message.reply_text(f"✅ تم تحديث البيانات. عدد القطع: {len(parts_data)}")
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """يستقبل رسالة صوتية، يحولها لنص، وبعدها يسوي نفس البحث العادي"""
+    """يستقبل رسالة صوتية ويحولها لنص"""
     processing_msg = await update.message.reply_text("🎙️ جاري تحويل الصوت لنص...")
 
     voice = update.message.voice
@@ -283,7 +280,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.message.text.strip()
 
-    # نفحص أول إذا الرسالة فيها معايير فلترة (موقع/كمية/نافذ)
     filtered = filter_query(query)
     if filtered is not None:
         if not filtered:
@@ -317,45 +313,92 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(header + body, parse_mode="Markdown")
 
 
-class HealthHandler(BaseHTTPRequestHandler):
-    """خادم بسيط بس عشان Render يشوف بورت مفتوح ويعتبر الخدمة شغالة"""
+# ===== Webhook Handler =====
+
+class WebhookHandler(BaseHTTPRequestHandler):
+    """يستقبل الـ updates من تليكرام عبر POST"""
+
+    def do_POST(self):
+        if self.path == "/webhook":
+            content_length = int(self.headers["Content-Length"])
+            post_data = self.rfile.read(content_length)
+
+            try:
+                update_data = json.loads(post_data)
+                # نرسل الـ update للبوت بشكل async
+                asyncio.create_task(app.process_update(Update.de_json(update_data, app.bot)))
+
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"OK")
+            except Exception as e:
+                logger.error(f"خطأ بمعالجة الـ webhook: {e}")
+                self.send_response(500)
+                self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
 
     def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"warehouse-bot is running")
+        """للفحص أن الخدمة شغالة"""
+        if self.path == "/" or self.path == "/health":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"warehouse-bot is running")
+        else:
+            self.send_response(404)
+            self.end_headers()
 
     def log_message(self, format, *args):
-        pass  # نسكت لوگز HTTP عشان ما تخلط مع لوگز البوت
+        pass  # نسكت اللوگز الزائدة
 
 
-def start_health_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+def run_webhook_server():
+    """يشغل خادم HTTP يستقبل الـ updates من تليكرام"""
+    server = HTTPServer(("0.0.0.0", WEBHOOK_PORT), WebhookHandler)
+    logger.info(f"Webhook server listening on port {WEBHOOK_PORT}")
     server.serve_forever()
 
 
-def main():
+async def set_webhook(application):
+    """يسجل الـ webhook عند تليكرام"""
+    webhook_url = f"{WEBHOOK_URL}/webhook"
+    logger.info(f"Setting webhook to {webhook_url}")
+    await application.bot.set_webhook(url=webhook_url)
+
+
+import asyncio
+
+
+async def main():
+    global app
+
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "لازم تحط توكن البوت بمتغير البيئة BOT_TOKEN قبل التشغيل."
-        )
+        raise RuntimeError("لازم تحط توكن البوت بمتغير البيئة BOT_TOKEN")
 
     load_parts()
 
-    # نشغل خادم الصحة بخيط منفصل عشان Render يعتبر الخدمة شغالة فوراً
-    threading.Thread(target=start_health_server, daemon=True).start()
+    # بناء التطبيق
+    app = Application.builder().token(BOT_TOKEN).build()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-
+    # إضافة المعالجات
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reload", reload_data))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("البوت اشتغل... 🚀")
-    app.run_polling()
+    # تسجيل الـ webhook
+    await set_webhook(app)
+
+    # تشغيل خادم HTTP بخيط منفصل
+    webhook_thread = threading.Thread(target=run_webhook_server, daemon=True)
+    webhook_thread.start()
+
+    logger.info("البوت اشتغل مع Webhook... 🚀")
+
+    # نبقى البرنامج شغال
+    await asyncio.sleep(float("inf"))
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
