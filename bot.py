@@ -8,8 +8,10 @@
 import csv
 import os
 import logging
+import threading
 from difflib import SequenceMatcher
 
+from flask import Flask
 from telegram import Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -29,6 +31,20 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CSV_PATH = os.path.join(os.path.dirname(__file__), "parts.csv")
 MAX_RESULTS = 8
+PORT = int(os.environ.get("PORT", 10000))  # Render يعطينا رقم المنفذ تلقائيًا بمتغير PORT
+
+# ===== سيرفر ويب بسيط (عشان UptimeRobot و Render يشوفون نشاط HTTP) =====
+web_app = Flask(__name__)
+
+
+@web_app.route("/")
+def health_check():
+    return f"البوت شغال ✅ | عدد القطع المسجلة: {len(parts_data)}"
+
+
+def run_web_server():
+    """يشغّل سيرفر Flask بخيط منفصل بالتوازي مع البوت"""
+    web_app.run(host="0.0.0.0", port=PORT)
 
 # ===== تحميل البيانات =====
 parts_data = []
@@ -220,6 +236,12 @@ def main():
         )
 
     load_parts()
+
+    # نشغّل سيرفر الويب بخيط منفصل (Thread) عشان يشتغل بالتوازي مع البوت
+    # هذا يخلي Render يشوف نشاط HTTP، وأيضًا يسمح لـ UptimeRobot يزور الرابط
+    web_thread = threading.Thread(target=run_web_server, daemon=True)
+    web_thread.start()
+    logger.info(f"سيرفر الويب اشتغل على المنفذ {PORT} 🌐")
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
