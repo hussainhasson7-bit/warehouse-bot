@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-بوت تليكرام لمخزن قطع الغيار
+بوت تليكرام لمخزن قطع الغيار — نسخة مجانية 100%
 يقرا بيانات من parts.csv ويرد على استفسارات المستخدم عن موقع/كمية أي قطعة
+يفهم اللهجة العادية عبر قاموس مرادفات محلي — بدون أي اتصال بخدمة AI مدفوعة
 """
 
 import csv
@@ -25,9 +26,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ===== الإعدادات =====
-BOT_TOKEN = os.environ.get("BOT_TOKEN")  # التوكن ياخذه من متغير بيئة (Environment Variable)
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CSV_PATH = os.path.join(os.path.dirname(__file__), "parts.csv")
-MAX_RESULTS = 8  # أقصى عدد نتائج نرجعها بكل بحث
+MAX_RESULTS = 8
 
 # ===== تحميل البيانات =====
 parts_data = []
@@ -44,43 +45,100 @@ def load_parts():
     logger.info(f"تم تحميل {len(parts_data)} قطعة من الملف")
 
 
+# ===== قاموس المرادفات واللهجة =====
+# ضيف هني أي كلمة عامية تسمعها بالمخزن وترجمتها للكلمة الرسمية بملف الاكسل
+# المفتاح = الكلمة العامية (بدون تشكيل)، القيمة = الكلمة الرسمية أو "" لحذفها كحشو
+
+SYNONYMS = {
+    "وين": "",
+    "ألكه": "",
+    "الكه": "",
+    "عندي": "",
+    "احتاج": "",
+    "اريد": "",
+    "ابي": "",
+    "كم": "",
+    "باقي": "",
+    "متبقي": "",
+    "شكد": "",
+    "شكو": "",
+    "موجود": "",
+    "موجوده": "",
+    "من": "",
+    "مال": "",
+    "ماكو": "",
+    "فيه": "",
+
+    "دكة": "فلتر",
+    "دكه": "فلتر",
+    "زيت المكينة": "زيت محرك",
+    "زيت المكنة": "زيت محرك",
+    "لمبة": "مصباح",
+    "لمبه": "مصباح",
+    "بطارية": "بطاريه",
+    "كفرات": "اطارات",
+    "كفر": "اطار",
+    "فحمات": "فرامل",
+    "بريك": "فرامل",
+    "رديتر": "رادياتير",
+    "دركسون": "مقود",
+}
+
+
 def normalize(text: str) -> str:
-    """تبسيط النص العربي عشان البحث يصير أدق (إزالة تشكيل، توحيد أشكال الألف والياء والتاء)"""
+    """تبسيط النص العربي عشان البحث يصير أدق"""
     if not text:
         return ""
     text = text.strip()
     replacements = {
         "أ": "ا", "إ": "ا", "آ": "ا",
         "ى": "ي", "ة": "ه",
-        "ـ": "",  # تطويل
+        "ـ": "",
     }
     for a, b in replacements.items():
         text = text.replace(a, b)
-    # حذف التشكيل
     diacritics = "ًٌٍَُِّْ"
     for d in diacritics:
         text = text.replace(d, "")
     return text.lower()
 
 
+def apply_synonyms(text: str) -> str:
+    """يستبدل الكلمات العامية بمرادفاتها الرسمية، ويحذف كلمات الحشو"""
+    words = text.split()
+    result_words = []
+    for w in words:
+        w_clean = w.strip("؟?!.,")
+        w_norm = normalize(w_clean)
+        if w_norm in SYNONYMS:
+            replacement = SYNONYMS[w_norm]
+            if replacement:
+                result_words.append(replacement)
+        else:
+            result_words.append(w_clean)
+    return " ".join(result_words).strip()
+
+
 def search_parts(query: str):
     """
-    يدور عن القطعة بثلاث مراحل:
+    يدور عن القطعة بأربع مراحل:
+    0) تطبيق قاموس المرادفات لتنظيف الجملة
     1) تطابق تام بالرمز (code)
-    2) تطابق جزئي بالاسم (كل كلمات البحث موجودة بالاسم)
-    3) تشابه تقريبي (fuzzy) لو ما لقى شي بالمرحلتين فوق
+    2) تطابق جزئي بالاسم
+    3) تشابه تقريبي (fuzzy)
     """
-    q_norm = normalize(query)
+    cleaned_query = apply_synonyms(query)
+    search_text = cleaned_query if cleaned_query else query
+
+    q_norm = normalize(search_text)
     if not q_norm:
         return []
 
-    # 1) بحث بالرمز
-    if query.strip().isdigit():
-        code_matches = [p for p in parts_data if str(p.get("code", "")).strip() == query.strip()]
+    if search_text.strip().isdigit():
+        code_matches = [p for p in parts_data if str(p.get("code", "")).strip() == search_text.strip()]
         if code_matches:
             return code_matches[:MAX_RESULTS]
 
-    # 2) بحث جزئي - كل كلمة بالسؤال لازم تكون موجودة بالاسم
     query_words = q_norm.split()
     contains_matches = []
     for p in parts_data:
@@ -88,11 +146,9 @@ def search_parts(query: str):
         if all(w in name_norm for w in query_words):
             contains_matches.append(p)
     if contains_matches:
-        # رتبها: الأقرب بالطول أول (الاسم الأقصر يعني تطابق أدق)
         contains_matches.sort(key=lambda p: len(p.get("name", "")))
         return contains_matches[:MAX_RESULTS]
 
-    # 3) بحث تقريبي (fuzzy) لو مافيه نتايج مباشرة
     scored = []
     for p in parts_data:
         name_norm = normalize(p.get("name", ""))
@@ -126,15 +182,14 @@ def format_result(p: dict) -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً بيك 👋\n\n"
-        "أرسلي اسم القطعة أو رمزها وراح أدورلك عليها بالمخزن.\n"
-        "مثال: فلتر زيت لاندكروزر\n"
+        "اكتبلي شنو تحتاج بلهجتك العادية وراح أفهمها وأدورلك عليها.\n"
+        "مثال: وين ألكه فلتر الزيت مال اللاندكروزر؟\n"
         "أو: 45 (رمز القطعة)\n\n"
         f"عدد القطع المسجلة حالياً: {len(parts_data)}"
     )
 
 
 async def reload_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """أمر لإعادة تحميل البيانات لو تحدّث ملف الإكسل (يشتغل بس لو حدّثت parts.csv بالسيرفر)"""
     load_parts()
     await update.message.reply_text(f"✅ تم تحديث البيانات. عدد القطع: {len(parts_data)}")
 
