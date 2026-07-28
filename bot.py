@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-بوت تليكرام لمخزن قطع الغيار — نسخة مجانية 100%
-يقرا بيانات من parts.csv ويرد على استفسارات المستخدم عن موقع/كمية أي قطعة
-يفهم اللهجة العادية عبر قاموس مرادفات محلي — بدون أي اتصال بخدمة AI مدفوعة
+بوت تليكرام لمخزن قطع الغيار
+يقرأ بيانات من parts.csv ويرد على استفسارات المستخدم عن موقع/كمية أي قطعة
+يفهم اللهجة العادية عبر قاموس مرادفات محلي — بدون أي اتصال بخدمة مدفوعة
+
+الميزة الجديدة (١): نظام صلاحيات — أدمن مقابل مستخدم عادي
 """
 
 import csv
@@ -31,27 +33,17 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CSV_PATH = os.path.join(os.path.dirname(__file__), "parts.csv")
 MAX_RESULTS = 8
-PORT = int(os.environ.get("PORT", 10000))  # Render يعطينا رقم المنفذ تلقائيًا بمتغير PORT
+PORT = int(os.environ.get("PORT", 10000))
 
-# ===== سيرفر ويب بسيط (عشان UptimeRobot و Render يشوفون نشاط HTTP) =====
-web_app = Flask(__name__)
-
-
-@web_app.route("/")
-def health_check():
-    return f"البوت شغال ✅ | عدد القطع المسجلة: {len(parts_data)}"
-
-
-def run_web_server():
-    """يشغّل سيرفر Flask بخيط منفصل بالتوازي مع البوت"""
-    web_app.run(host="0.0.0.0", port=PORT)
+# قائمة آيديهات الأدمن — تُقرأ من متغير بيئة ADMIN_IDS، مفصولة بفواصل
+# مثال بقيمة المتغير بـ Render: 7297643917,111111111
+ADMIN_IDS = [x.strip() for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()]
 
 # ===== تحميل البيانات =====
 parts_data = []
 
 
 def load_parts():
-    """يقرا ملف parts.csv ويحمله بالذاكرة"""
     global parts_data
     parts_data = []
     with open(CSV_PATH, encoding="utf-8-sig") as f:
@@ -62,90 +54,49 @@ def load_parts():
 
 
 # ===== قاموس المرادفات واللهجة =====
-# ضيف هني أي كلمة عامية تسمعها بالمخزن وترجمتها للكلمة الرسمية بملف الاكسل
-# المفتاح = الكلمة العامية (بدون تشكيل)، القيمة = الكلمة الرسمية أو "" لحذفها كحشو
-
 SYNONYMS = {
-    "وين": "",
-    "ألكه": "",
-    "الكه": "",
-    "عندي": "",
-    "احتاج": "",
-    "اريد": "",
-    "ابي": "",
-    "كم": "",
-    "باقي": "",
-    "متبقي": "",
-    "شكد": "",
-    "شكو": "",
-    "موجود": "",
-    "موجوده": "",
-    "من": "",
-    "مال": "",
-    "ماكو": "",
-    "فيه": "",
-
-    "دكة": "فلتر",
-    "دكه": "فلتر",
-    "زيت المكينة": "زيت محرك",
-    "زيت المكنة": "زيت محرك",
-    "لمبة": "مصباح",
-    "لمبه": "مصباح",
+    "وين": "", "ألكه": "", "الكه": "", "عندي": "", "احتاج": "",
+    "اريد": "", "ابي": "", "كم": "", "باقي": "", "متبقي": "",
+    "شكد": "", "شكو": "", "موجود": "", "موجوده": "", "من": "",
+    "مال": "", "ماكو": "", "فيه": "",
+    "دكة": "فلتر", "دكه": "فلتر",
+    "زيت المكينة": "زيت محرك", "زيت المكنة": "زيت محرك",
+    "لمبة": "مصباح", "لمبه": "مصباح",
     "بطارية": "بطاريه",
-    "كفرات": "اطارات",
-    "كفر": "اطار",
-    "فحمات": "فرامل",
-    "بريك": "فرامل",
-    "رديتر": "رادياتير",
-    "دركسون": "مقود",
+    "كفرات": "اطارات", "كفر": "اطار",
+    "فحمات": "فرامل", "بريك": "فرامل",
+    "رديتر": "رادياتير", "دركسون": "مقود",
 }
 
 
 def normalize(text: str) -> str:
-    """تبسيط النص العربي عشان البحث يصير أدق"""
     if not text:
         return ""
     text = text.strip()
-    replacements = {
-        "أ": "ا", "إ": "ا", "آ": "ا",
-        "ى": "ي", "ة": "ه",
-        "ـ": "",
-    }
-    for a, b in replacements.items():
+    for a, b in {"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه", "ـ": ""}.items():
         text = text.replace(a, b)
-    diacritics = "ًٌٍَُِّْ"
-    for d in diacritics:
+    for d in "ًٌٍَُِّْ":
         text = text.replace(d, "")
     return text.lower()
 
 
 def apply_synonyms(text: str) -> str:
-    """يستبدل الكلمات العامية بمرادفاتها الرسمية، ويحذف كلمات الحشو"""
     words = text.split()
-    result_words = []
+    out = []
     for w in words:
         w_clean = w.strip("؟?!.,")
         w_norm = normalize(w_clean)
         if w_norm in SYNONYMS:
-            replacement = SYNONYMS[w_norm]
-            if replacement:
-                result_words.append(replacement)
+            if SYNONYMS[w_norm]:
+                out.append(SYNONYMS[w_norm])
         else:
-            result_words.append(w_clean)
-    return " ".join(result_words).strip()
+            out.append(w_clean)
+    return " ".join(out).strip()
 
 
 def search_parts(query: str):
-    """
-    يدور عن القطعة بأربع مراحل:
-    0) تطبيق قاموس المرادفات لتنظيف الجملة
-    1) تطابق تام بالرمز (code)
-    2) تطابق جزئي بالاسم
-    3) تشابه تقريبي (fuzzy)
-    """
     cleaned_query = apply_synonyms(query)
     search_text = cleaned_query if cleaned_query else query
-
     q_norm = normalize(search_text)
     if not q_norm:
         return []
@@ -193,21 +144,58 @@ def format_result(p: dict) -> str:
     )
 
 
+def is_admin(update: Update) -> bool:
+    """يفحص إذا كان المستخدم المرسل موجود بقائمة الأدمن"""
+    return str(update.effective_user.id) in ADMIN_IDS
+
+
+# ===== سيرفر ويب بسيط (Keep-alive) =====
+web_app = Flask(__name__)
+
+
+@web_app.route("/")
+def health_check():
+    return f"البوت شغال ✅ | عدد القطع المسجلة: {len(parts_data)}"
+
+
+def run_web_server():
+    web_app.run(host="0.0.0.0", port=PORT)
+
+
 # ===== أوامر البوت =====
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    role = "🔑 أدمن" if is_admin(update) else "👤 مستخدم عادي"
     await update.message.reply_text(
         "أهلاً بيك 👋\n\n"
-        "اكتبلي شنو تحتاج بلهجتك العادية وراح أفهمها وأدورلك عليها.\n"
-        "مثال: وين ألكه فلتر الزيت مال اللاندكروزر؟\n"
+        "اكتبلي اسم القطعة أو رمزها وراح أدورلك عليها بالمخزن.\n"
+        "مثال: فلتر زيت لاندكروزر\n"
         "أو: 45 (رمز القطعة)\n\n"
-        f"عدد القطع المسجلة حالياً: {len(parts_data)}"
+        f"عدد القطع المسجلة حالياً: {len(parts_data)}\n"
+        f"صلاحيتك الحالية: {role}\n\n"
+        f"معرّفك الرقمي (Telegram ID): `{update.effective_user.id}`"
     )
 
 
 async def reload_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """أول أمر نحميه بنظام الصلاحيات — الأدمن فقط يقدر يعيد تحميل البيانات"""
+    if not is_admin(update):
+        await update.message.reply_text(
+            "🚫 هذا الأمر مخصص للأدمن فقط.\n"
+            f"معرّفك الرقمي: `{update.effective_user.id}` — إذا تحتاج صلاحية، تواصل مع مدير المخزن."
+        )
+        return
+
     load_parts()
     await update.message.reply_text(f"✅ تم تحديث البيانات. عدد القطع: {len(parts_data)}")
+
+
+async def whoami_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """أمر مساعد يطلع لأي مستخدم آيديه وصلاحيته الحالية"""
+    role = "🔑 أدمن" if is_admin(update) else "👤 مستخدم عادي"
+    await update.message.reply_text(
+        f"معرّفك الرقمي: `{update.effective_user.id}`\nصلاحيتك: {role}"
+    )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -235,10 +223,11 @@ def main():
             "لازم تحط توكن البوت بمتغير البيئة BOT_TOKEN قبل التشغيل."
         )
 
+    if not ADMIN_IDS:
+        logger.warning("⚠️ ما فيه ADMIN_IDS مضبوط — أوامر الأدمن راح تكون مقفلة للجميع.")
+
     load_parts()
 
-    # نشغّل سيرفر الويب بخيط منفصل (Thread) عشان يشتغل بالتوازي مع البوت
-    # هذا يخلي Render يشوف نشاط HTTP، وأيضًا يسمح لـ UptimeRobot يزور الرابط
     web_thread = threading.Thread(target=run_web_server, daemon=True)
     web_thread.start()
     logger.info(f"سيرفر الويب اشتغل على المنفذ {PORT} 🌐")
@@ -247,6 +236,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reload", reload_data))
+    app.add_handler(CommandHandler("whoami", whoami_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("البوت اشتغل... 🚀")
